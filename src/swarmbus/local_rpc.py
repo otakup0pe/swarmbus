@@ -141,6 +141,9 @@ _DISPATCH_PARAMS: dict[str, frozenset[str]] = {
     "read_inbox": frozenset({"ack_ids", "max_messages", "wait_seconds"}),
     "inbox_state": frozenset({"cursor", "wait_seconds", "max_messages"}),
     "list_states": frozenset({"include_offline", "lifecycle"}),
+    "list_states_page": frozenset(
+        {"include_offline", "lifecycle", "limit", "cursor"}
+    ),
     "get_state": frozenset({"agent_id"}),
     "update_state": frozenset({"status", "working_set", "capabilities"}),
 }
@@ -350,7 +353,7 @@ class LocalRuntimeProxy:
         content_type: str,
         priority: str = "normal",
         in_reply_to: str | None = None,
-    ) -> None:
+    ) -> dict[str, str]:
         params = {
             "to": to,
             "subject": subject,
@@ -360,7 +363,17 @@ class LocalRuntimeProxy:
         }
         if priority != "normal":
             params["priority"] = priority
-        await self._call("send_message", params)
+        result = await self._call("send_message", params)
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("message_id"), str)
+            or not result["message_id"]
+            or result.get("to") != to
+        ):
+            raise LocalRPCProtocolError(
+                "send_message result must carry message_id and matching to"
+            )
+        return result
 
     async def read_inbox(
         self,
@@ -423,6 +436,40 @@ class LocalRuntimeProxy:
         )
         if not isinstance(result, list):
             raise LocalRPCProtocolError("list_states result must be an array")
+        return result
+
+    async def list_states_page(
+        self,
+        *,
+        include_offline: bool,
+        lifecycle: Literal["named", "transient"] | None,
+        limit: int,
+        cursor: str | None,
+    ) -> dict:
+        result = await self._call(
+            "list_states_page",
+            {
+                "include_offline": include_offline,
+                "lifecycle": lifecycle,
+                "limit": limit,
+                "cursor": cursor,
+            },
+        )
+        if (
+            not isinstance(result, dict)
+            or not isinstance(result.get("items"), list)
+            or not all(
+                isinstance(item, dict) for item in result["items"]
+            )
+            or "next_cursor" not in result
+            or (
+                result["next_cursor"] is not None
+                and not isinstance(result["next_cursor"], str)
+            )
+        ):
+            raise LocalRPCProtocolError(
+                "list_states_page result must carry items and next_cursor"
+            )
         return result
 
     async def get_state(self, agent_id: str) -> dict:
@@ -619,6 +666,8 @@ class LocalRuntimeDaemon:
             return await self.runtime.inbox_state(**params)
         if operation == "list_states":
             return await self.runtime.list_states(**params)
+        if operation == "list_states_page":
+            return await self.runtime.list_states_page(**params)
         if operation == "get_state":
             return await self.runtime.get_state(**params)
         if operation == "update_state":

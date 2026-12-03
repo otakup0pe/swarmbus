@@ -78,6 +78,9 @@ class _FakeRuntime:
             }
         )
         self.list_states = AsyncMock(return_value=[])
+        self.list_states_page = AsyncMock(
+            return_value={"items": [], "next_cursor": None}
+        )
         self.get_state = AsyncMock(return_value={})
         self.update_state = AsyncMock(return_value={})
 
@@ -263,15 +266,18 @@ async def test_inbox_state_round_trips_without_consuming_messages(tmp_path):
 @pytest.mark.asyncio
 async def test_default_priority_is_omitted_for_old_daemon_compatibility():
     proxy = LocalRuntimeProxy("/unused/runtime.sock")
-    proxy._call = AsyncMock()
+    proxy._call = AsyncMock(
+        return_value={"message_id": "message-1", "to": "wren"}
+    )
 
-    await proxy.send_message(
+    result = await proxy.send_message(
         to="wren",
         subject="hello",
         body="world",
         content_type="text/plain",
     )
 
+    assert result == {"message_id": "message-1", "to": "wren"}
     proxy._call.assert_awaited_once_with(
         "send_message",
         {
@@ -282,6 +288,66 @@ async def test_default_priority_is_omitted_for_old_daemon_compatibility():
             "in_reply_to": None,
         },
     )
+
+
+@pytest.mark.asyncio
+async def test_state_page_proxy_preserves_the_page_envelope():
+    proxy = LocalRuntimeProxy("/unused/runtime.sock")
+    proxy._call = AsyncMock(
+        return_value={
+            "items": [{"agent_id": "wren"}],
+            "next_cursor": "next-page",
+        }
+    )
+
+    result = await proxy.list_states_page(
+        include_offline=True,
+        lifecycle="named",
+        limit=25,
+        cursor="current-page",
+    )
+
+    assert result == {
+        "items": [{"agent_id": "wren"}],
+        "next_cursor": "next-page",
+    }
+    proxy._call.assert_awaited_once_with(
+        "list_states_page",
+        {
+            "include_offline": True,
+            "lifecycle": "named",
+            "limit": 25,
+            "cursor": "current-page",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        {"next_cursor": None},
+        {"items": [], "cursor": None},
+        {"items": "not-an-array", "next_cursor": None},
+        {"items": ["not-an-object"], "next_cursor": None},
+        {"items": [], "next_cursor": 1},
+    ],
+)
+@pytest.mark.asyncio
+async def test_state_page_proxy_rejects_malformed_envelopes(result):
+    proxy = LocalRuntimeProxy("/unused/runtime.sock")
+    proxy._call = AsyncMock(return_value=result)
+
+    with pytest.raises(
+        LocalRPCProtocolError,
+        match="must carry items and next_cursor",
+    ):
+        await proxy.list_states_page(
+            include_offline=False,
+            lifecycle=None,
+            limit=50,
+            cursor=None,
+        )
+
 
 
 @pytest.mark.asyncio
@@ -600,15 +666,18 @@ async def test_transport_error_preserves_read_inbox_contract(tmp_path):
 @pytest.mark.asyncio
 async def test_send_message_uses_the_existing_runtime_contract():
     proxy = LocalRuntimeProxy("/unused/runtime.sock")
-    proxy._call = AsyncMock()
+    proxy._call = AsyncMock(
+        return_value={"message_id": "message-1", "to": "wren"}
+    )
 
-    await proxy.send_message(
+    result = await proxy.send_message(
         to="wren",
         subject="hello",
         body="world",
         content_type="text/plain",
     )
 
+    assert result == {"message_id": "message-1", "to": "wren"}
     proxy._call.assert_awaited_once_with(
         "send_message",
         {
@@ -619,6 +688,33 @@ async def test_send_message_uses_the_existing_runtime_contract():
             "in_reply_to": None,
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        {},
+        {"message_id": "", "to": "wren"},
+        {"message_id": 1, "to": "wren"},
+        {"message_id": "message-1", "to": "finch"},
+    ],
+)
+async def test_send_message_rejects_malformed_result(result):
+    proxy = LocalRuntimeProxy("/unused/runtime.sock")
+    proxy._call = AsyncMock(return_value=result)
+
+    with pytest.raises(
+        LocalRPCProtocolError,
+        match="send_message result must carry message_id and matching to",
+    ):
+        await proxy.send_message(
+            to="wren",
+            subject="hello",
+            body="world",
+            content_type="text/plain",
+        )
 
 
 @pytest.mark.asyncio
@@ -998,6 +1094,9 @@ class Runtime:
 
     async def list_states(self, **kwargs):
         return []
+
+    async def list_states_page(self, **kwargs):
+        return {"items": [], "next_cursor": None}
 
     async def get_state(self, agent_id):
         return {"agent_id": agent_id}

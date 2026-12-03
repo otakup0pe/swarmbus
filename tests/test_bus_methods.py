@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import aiomqtt
 
+from swarmbus.archive import SQLiteMessageStore
 from swarmbus.bus import AgentBus, _legacy_presence_payload
 from swarmbus.message import AgentMessage
 from swarmbus.registry import PresenceRecord
@@ -906,8 +907,6 @@ def _topic_client(payloads):
 
 @pytest.mark.asyncio
 async def test_read_inbox_skips_held_messages_and_records_admitted_ones(tmp_path):
-    from swarmbus.archive import SQLiteMessageStore
-
     store = SQLiteMessageStore(tmp_path / "me.sqlite3", managed=False, hop_limit=4)
     bus = AgentBus(agent_id="me", broker="localhost", hold_store=store)
     past = AgentMessage.create(from_="wren", to="me", subject="past", body="b", hops=5)
@@ -916,7 +915,10 @@ async def test_read_inbox_skips_held_messages_and_records_admitted_ones(tmp_path
     payloads = [m.to_json().encode() for m in (past, tripped, ok)]
 
     with patch("swarmbus.bus.aiomqtt.Client", return_value=_topic_client(payloads)):
-        result = await bus.read_inbox(max_messages=1, drain_timeout=0.2)
+        result = await bus.read_inbox(
+            max_messages=1,
+            drain_timeout=float("inf"),
+        )
 
     assert [m["subject"] for m in result] == ["ok"]
     holds = await store.list_holds()
@@ -927,6 +929,6 @@ async def test_read_inbox_skips_held_messages_and_records_admitted_ones(tmp_path
     empty = SQLiteMessageStore(tmp_path / "empty" / "me.sqlite3", managed=False)
     bus = AgentBus(agent_id="me", broker="localhost", hold_store=empty)
     with patch("swarmbus.bus.aiomqtt.Client", return_value=_topic_client([])):
-        assert await bus.read_inbox(drain_timeout=0.1) == []
+        assert await bus.read_inbox(drain_timeout=float("inf")) == []
     assert (tmp_path / "empty" / "me.sqlite3").exists()
 
