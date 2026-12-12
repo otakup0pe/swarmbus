@@ -21,10 +21,12 @@ from .message import (
     DEFAULT_RATE_LIMIT,
     AgentMessage,
     SendPriority,
+    _compact_json_bytes,
     _validate_registered_agent_id,
     sanitize_field,
 )
 from .registry import (
+    DEFAULT_STATE_PAGE_SIZE,
     AgentLifecycle,
     RegistryCache,
     RegistryRecord,
@@ -40,6 +42,24 @@ _STORE_RETRY_BACKOFF_MAX = 60.0
 _CONNECTION_STABILITY_SECONDS = 30.0
 _REPLAY_SETTLE_SECONDS = 0.1
 _DIRECTORY_SETTLE_SECONDS = 0.1
+MAX_INBOX_MESSAGES = 10
+MAX_INBOX_PAGE_BYTES = 768 * 1024
+
+
+def _bound_inbox_page(messages: list[dict]) -> list[dict]:
+    page: list[dict] = []
+    serialized_bytes = 2
+    for message in messages:
+        added_bytes = len(_compact_json_bytes(message)) + (1 if page else 0)
+        if serialized_bytes + added_bytes > MAX_INBOX_PAGE_BYTES:
+            break
+        page.append(message)
+        serialized_bytes += added_bytes
+    if messages and not page:
+        raise ValueError(
+            "one inbox row exceeds the serialized page limit"
+        )
+    return page
 
 
 class TransportUnavailable(RuntimeError):
@@ -788,7 +808,7 @@ class ManagedMCPRuntime:
         content_type: str = "text/plain",
         priority: SendPriority = "normal",
         in_reply_to: str | None = None,
-    ) -> None:
+    ) -> dict[str, str]:
         if priority not in get_args(SendPriority):
             raise ValueError("priority must be low, normal, or high")
         if self._client is None:
@@ -819,6 +839,7 @@ class ManagedMCPRuntime:
             qos=1,
             retain=False,
         )
+        return {"message_id": message.id, "to": to}
 
     def _transport_unavailable(
         self,
@@ -868,13 +889,23 @@ class ManagedMCPRuntime:
         *,
         max_messages: int,
     ) -> list[dict]:
-        reader = getattr(self.store, "read_with_status", None)
-        if reader is None:
-            return await self.store.read(max_messages=max_messages)
-        messages, quarantined_ids = await reader(max_messages=max_messages)
+        sqlite_store = type(self.store) is SQLiteMessageStore
+        if sqlite_store:
+            messages, quarantined_ids = await self.store.read_with_status(
+                max_messages=max_messages,
+                max_page_bytes=MAX_INBOX_PAGE_BYTES,
+            )
+        else:
+            reader = getattr(self.store, "read_with_status", None)
+            if reader is None:
+                return _bound_inbox_page(
+                    await self.store.read(max_messages=max_messages)
+                )
+            messages, quarantined_ids = await reader(max_messages=max_messages)
+
         if quarantined_ids:
             await self._advance_inbox_generation()
-        return messages
+        return messages if sqlite_store else _bound_inbox_page(messages)
 
     async def inbox_state(
         self,
@@ -967,8 +998,14 @@ class ManagedMCPRuntime:
         wait_seconds: float = 0.0,
     ) -> list[dict]:
         """Acknowledge a prior batch, then read or wait for pending messages."""
-        if max_messages < 0:
-            raise ValueError("max_messages must be non-negative")
+        if (
+            isinstance(max_messages, bool)
+            or not isinstance(max_messages, int)
+            or not 0 <= max_messages <= MAX_INBOX_MESSAGES
+        ):
+            raise ValueError(
+                f"max_messages must be in 0..{MAX_INBOX_MESSAGES}"
+            )
         if wait_seconds < 0:
             raise ValueError("wait_seconds must be non-negative")
 
@@ -1079,6 +1116,24 @@ class ManagedMCPRuntime:
         return self.registry.list_states(
             include_offline=include_offline,
             lifecycle=lifecycle,
+        )
+
+    async def list_states_page(
+        self,
+        *,
+        include_offline: bool = False,
+        lifecycle: AgentLifecycle | None = None,
+        limit: int = DEFAULT_STATE_PAGE_SIZE,
+        cursor: str | None = None,
+    ) -> dict:
+        if not self.presence:
+            raise self._presence_required("list agent registry state")
+        await self._await_directory_ready()
+        return self.registry.list_states_page(
+            include_offline=include_offline,
+            lifecycle=lifecycle,
+            limit=limit,
+            cursor=cursor,
         )
 
     async def get_state(self, agent_id: str) -> dict:

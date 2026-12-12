@@ -24,6 +24,7 @@ from .message import (
     DEFAULT_RATE_LIMIT,
     RATE_WINDOW,
     AgentMessage,
+    _compact_json_bytes,
     sanitize_field,
 )
 from .topics import BROADCAST_TOPIC, DEFAULT_TOPICS, TopicMap
@@ -1379,13 +1380,19 @@ class SQLiteMessageStore:
     async def read_with_status(
         self,
         max_messages: int = 10,
+        *,
+        max_page_bytes: int | None = None,
     ) -> tuple[list[dict], list[str]]:
         """Read pending rows and report rows newly quarantined while decoding."""
         if max_messages < 1:
             raise ValueError("max_messages must be at least 1")
+        if max_page_bytes is not None and max_page_bytes < 2:
+            raise ValueError("max_page_bytes must fit a JSON array")
         await self._ensure_open()
         messages: list[dict] = []
         quarantined_ids: list[str] = []
+        serialized_bytes = 2
+        page_full = False
         async with self._inbox_lock:
             async with self._connect() as db:
                 db.row_factory = aiosqlite.Row
@@ -1393,7 +1400,7 @@ class SQLiteMessageStore:
                 committed = False
                 try:
                     last_rowid = 0
-                    while len(messages) < max_messages:
+                    while not page_full and len(messages) < max_messages:
                         remaining = max_messages - len(messages)
                         async with db.execute(
                             f"""SELECT rowid AS inbox_rowid,
@@ -1421,12 +1428,14 @@ class SQLiteMessageStore:
                         for row in rows:
                             try:
                                 message = self._deserialize_row(row)
-                            except (
-                                ValidationError,
-                                json.JSONDecodeError,
-                                TypeError,
-                                ValueError,
-                            ) as exc:
+                                row_bytes = 0
+                                if max_page_bytes is not None:
+                                    row_bytes = len(_compact_json_bytes(message))
+                                    if row_bytes + 2 > max_page_bytes:
+                                        raise ValueError(
+                                            "inbox row exceeds the serialized page limit"
+                                        )
+                            except (TypeError, ValueError) as exc:
                                 quarantined.append(
                                     (
                                         quarantine_time,
@@ -1436,7 +1445,15 @@ class SQLiteMessageStore:
                                 )
                                 quarantined_ids.append(row["id"])
                             else:
+                                added_bytes = row_bytes + (1 if messages else 0)
+                                if (
+                                    max_page_bytes is not None
+                                    and serialized_bytes + added_bytes > max_page_bytes
+                                ):
+                                    page_full = True
+                                    break
                                 messages.append(message)
+                                serialized_bytes += added_bytes
 
                         if quarantined:
                             await db.executemany(
@@ -1453,9 +1470,17 @@ class SQLiteMessageStore:
                         await db.rollback()
         return messages, quarantined_ids
 
-    async def read(self, max_messages: int = 10) -> list[dict]:
-        """Read valid unacknowledged rows and quarantine malformed rows."""
-        messages, _ = await self.read_with_status(max_messages=max_messages)
+    async def read(
+        self,
+        max_messages: int = 10,
+        *,
+        max_page_bytes: int | None = None,
+    ) -> list[dict]:
+        """Read pending rows, quarantining invalid or individually oversized rows."""
+        messages, _ = await self.read_with_status(
+            max_messages=max_messages,
+            max_page_bytes=max_page_bytes,
+        )
         return messages
 
     async def pending_metadata(self, limit: int = 1000) -> dict:
