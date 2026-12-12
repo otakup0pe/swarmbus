@@ -208,6 +208,25 @@ async def test_watch_inbox_returns_first_valid_envelope():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read_inbox", "watch_inbox"])
+async def test_agent_bus_omits_application_assertion_from_inbox_output(operation):
+    message = AgentMessage.create("sender", "me", "fixture", "visible body")
+    message = message.model_copy(update={"application_assertion": "private assertion"})
+    with patch(
+        "swarmbus.bus.aiomqtt.Client",
+        return_value=_FakeClient([message.to_json().encode()]),
+    ):
+        bus = AgentBus(agent_id="me")
+        if operation == "read_inbox":
+            (result,) = await bus.read_inbox()
+        else:
+            result = await bus.watch_inbox()
+    assert result is not None
+    assert result["body"] == "visible body"
+    assert "application_assertion" not in result
+
+
+@pytest.mark.asyncio
 async def test_watch_inbox_skips_malformed_then_returns_good():
     payloads = [b"garbage", _envelope(subject="good")]
     with patch("swarmbus.bus.aiomqtt.Client", return_value=_FakeClient(payloads)):

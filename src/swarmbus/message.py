@@ -135,6 +135,7 @@ class AgentMessage(BaseModel):
     hops: int = Field(default=0, ge=0, strict=True)  # replies since the first message of the chain
     origin: Optional[str] = Field(default=None, max_length=128)  # agent id that sent the first message of the chain
     envelope_version: int = 1           # absent on the wire = a pre-0.2.1 sender
+    application_assertion: Optional[str] = Field(default=None, max_length=8192)
 
     @field_validator("from_agent", mode="before")
     @classmethod
@@ -161,7 +162,8 @@ class AgentMessage(BaseModel):
         return v
 
     @field_validator(
-        "reply_to", "in_reply_to", "origin", "content_type", "priority", mode="after"
+        "reply_to", "in_reply_to", "origin", "content_type", "priority",
+        "application_assertion", mode="after",
     )
     @classmethod
     def validate_metadata_text(cls, v: Optional[str]) -> Optional[str]:
@@ -206,8 +208,10 @@ class AgentMessage(BaseModel):
             "envelope_version": ENVELOPE_VERSION,
         })
 
-    def to_json(self) -> str:
+    def to_json(self, *, include_application_assertion: bool = True) -> str:
         data = self.model_dump(by_alias=True)
+        if not include_application_assertion or self.application_assertion is None:
+            data.pop("application_assertion")
         data["ts"] = self.ts.isoformat()
         return json.dumps(data)
 

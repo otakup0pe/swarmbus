@@ -11,6 +11,7 @@ Scenarios not yet covered (deliberately -- see README or issues):
   * LWT on unclean TCP abort -- cannot reliably force from test code
 """
 import asyncio
+import hmac
 import inspect
 import json
 import os
@@ -462,6 +463,183 @@ async def test_durable_runtime_replays_offline_delivery_across_restarts(
                 DEFAULT_TOPICS.registry("consumer"),
                 DEFAULT_TOPICS.presence("consumer"),
             ],
+        )
+
+
+@pytest.mark.asyncio
+async def test_application_assertion_survives_offline_delivery(
+    mosquitto_broker, tmp_path,
+):
+    host, port = mosquitto_broker
+    receiver_id = "assertion-worker"
+    now = 0
+    verifier_ready = False
+    verification_retried = asyncio.Event()
+    duplicate_verified = asyncio.Event()
+    verified_ids: set[str] = set()
+
+    def sign(message: AgentMessage, claims: dict) -> str:
+        envelope = json.loads(message.to_json())
+        envelope.pop("application_assertion", None)
+        data = json.dumps([envelope, claims], sort_keys=True).encode()
+        return hmac.new(b"test-only issuer key", data, "sha256").hexdigest()
+
+    def make_assertion(message: AgentMessage) -> str:
+        claims = {
+            "contributors": ["alice"],
+            "recipients": ["alice", "bob"],
+            "expires": 1,
+        }
+        return json.dumps([claims, sign(message, claims)])
+
+    def verify(message: AgentMessage) -> bool:
+        claims, signature = json.loads(message.application_assertion or "null")
+        valid = (
+            claims["expires"] > now
+            and hmac.compare_digest(signature, sign(message, claims))
+        )
+        if valid and not verifier_ready:
+            verification_retried.set()
+            raise RuntimeError("issuer key store temporarily unavailable")
+        if valid:
+            if message.id in verified_ids:
+                duplicate_verified.set()
+            verified_ids.add(message.id)
+        return valid
+
+    published: list[AgentMessage] = []
+
+    def sign_handoff(message: AgentMessage) -> str:
+        assertion = make_assertion(message)
+        published.append(message.model_copy(update={"application_assertion": assertion}))
+        return assertion
+
+    runtimes: list[ManagedMCPRuntime] = []
+
+    async def start_runtime(agent_id: str, **kwargs) -> ManagedMCPRuntime:
+        runtime = ManagedMCPRuntime(
+            agent_id=agent_id,
+            broker=host,
+            port=port,
+            state_path=tmp_path / f"{agent_id}.sqlite3",
+            **kwargs,
+        )
+        runtimes.append(runtime)
+        await runtime.start()
+        await runtime.wait_until_ready()
+        return runtime
+
+    receiver_options = {
+        "persistent": True,
+        "presence": True,
+        "verify_application_assertion": verify,
+    }
+
+    try:
+        receiver = await start_runtime(receiver_id, persistent=True, presence=True)
+        sender = await start_runtime("assertion-issuer")
+        send = create_mcp_app(sender)._tool_fns["send_message"]
+        old = await send(to=receiver_id, subject="fixture", body="pre-existing row")
+        assert [message["id"] for message in await receiver.read_inbox(wait_seconds=5)] == [
+            old["message_id"]
+        ]
+        await receiver.stop()
+
+        with pytest.raises(ValueError, match="require a directed inbox"):
+            await sender.send_message(
+                to="broadcast",
+                subject="fixture",
+                body="must stay private",
+                make_application_assertion=sign_handoff,
+            )
+        assert published == []
+
+        unsigned = await send(to=receiver_id, subject="fixture", body="unsigned")
+        malformed = await sender.send_message(
+            to=receiver_id,
+            subject="fixture",
+            body="malformed assertion",
+            make_application_assertion=lambda _: "invalid JSON",
+        )
+        tampered = await sender.send_message(
+            to=receiver_id,
+            subject="fixture",
+            body="changed body",
+            make_application_assertion=lambda message: make_assertion(
+                message.model_copy(update={"body": "original body"})
+            ),
+        )
+        wrong_recipient = await sender.send_message(
+            to="other-worker",
+            subject="fixture",
+            body="valid assertion for another worker",
+            make_application_assertion=sign_handoff,
+        )
+        result = await sender.send_message(
+            to=receiver_id,
+            subject="fixture",
+            body="Alice asks in a room Bob can read.",
+            make_application_assertion=sign_handoff,
+        )
+        message_id = result["message_id"]
+        other_worker, duplicate = published
+        assert other_worker.to == "other-worker"
+        claims, signature = json.loads(other_worker.application_assertion)
+        assert hmac.compare_digest(signature, sign(other_worker, claims))
+        async with aiomqtt.Client(host, port=port) as relay:
+            for envelope in (other_worker, duplicate):
+                await relay.publish(
+                    DEFAULT_TOPICS.route(receiver_id),
+                    payload=envelope.to_json(),
+                    qos=1,
+                )
+
+        receiver = await start_runtime(receiver_id, **receiver_options)
+        await asyncio.wait_for(verification_retried.wait(), timeout=5)
+        assert await receiver.read_inbox() == []
+        assert (await receiver.inbox_state())["pending_messages"] == []
+        assert receiver.last_fatal_error is None
+        await receiver.stop()
+
+        verifier_ready = True
+        receiver = await start_runtime(receiver_id, **receiver_options)
+        await asyncio.wait_for(duplicate_verified.wait(), timeout=5)
+        inbox = await receiver.read_inbox(wait_seconds=5)
+        assert [message["id"] for message in inbox] == [message_id]
+        assert "application_assertion" not in inbox[0]
+        state = await receiver.inbox_state()
+        assert [row["id"] for row in state["pending_messages"]] == [message_id]
+        for refused in (old, unsigned, malformed, tampered, wrong_recipient):
+            assert await receiver.store.read_inbox_envelope(refused["message_id"]) is None
+
+        await receiver.stop()
+        receiver = await start_runtime(receiver_id, **receiver_options)
+        envelope = await receiver._read_verified_message(message_id)
+        assert envelope is not None
+        assert envelope.application_assertion is not None
+        claims, _ = json.loads(envelope.application_assertion)
+        assert claims["contributors"] == ["alice"]
+        assert claims["recipients"] == ["alice", "bob"]
+
+        before_expiry = await receiver.inbox_state()
+        now = 1
+        assert await receiver._read_verified_message(message_id) is None
+        expired = await receiver.inbox_state(cursor=before_expiry["cursor"])
+        assert expired["pending_messages"] == []
+        next_state = await receiver.inbox_state(cursor=expired["cursor"])
+        assert next_state["cursor"]["generation"] == expired["cursor"]["generation"] + 1
+        assert await receiver.read_inbox() == []
+    finally:
+        for runtime in reversed(runtimes):
+            await runtime.stop()
+        async with aiomqtt.Client(
+            host, port=port, identifier=f"swarmbus-{receiver_id}", clean_session=True,
+        ):
+            pass
+        await _clear_retained(
+            host,
+            port,
+            [DEFAULT_TOPICS.registry(receiver_id), DEFAULT_TOPICS.presence(receiver_id)],
         )
 
 
