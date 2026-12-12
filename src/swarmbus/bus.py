@@ -861,7 +861,9 @@ class AgentBus:
                                     )
                                     admitted = False
                             if admitted:
-                                messages.append(json.loads(msg.to_json()))
+                                messages.append(json.loads(
+                                    msg.to_json(include_application_assertion=False)
+                                ))
                         if len(messages) >= max_messages:
                             break
             except asyncio.TimeoutError:
@@ -949,7 +951,9 @@ class AgentBus:
                     async for mqtt_msg in client.messages:
                         try:
                             msg = AgentMessage.from_json(mqtt_msg.payload)
-                            result = json.loads(msg.to_json())
+                            result = json.loads(
+                                msg.to_json(include_application_assertion=False)
+                            )
                         except Exception as exc:
                             logger.warning(
                                 "watch_inbox: skipping bad envelope: %s",

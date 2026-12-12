@@ -6,6 +6,7 @@ import logging
 import random
 import sqlite3
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -64,6 +65,10 @@ def _bound_inbox_page(messages: list[dict]) -> list[dict]:
 
 class TransportUnavailable(RuntimeError):
     """The managed runtime has no live MQTT transport."""
+
+
+class ApplicationAssertionUnavailable(RuntimeError):
+    """Assertion verification could not complete and may be retried."""
 
 
 class PresenceRequiredError(RuntimeError):
@@ -132,7 +137,11 @@ class _ManualAckAdapter:
 
 
 class ManagedMCPRuntime:
-    """One MQTT connection and persistent SQLite inbox for an MCP server."""
+    """One MQTT connection and persistent SQLite inbox for an MCP server.
+
+    Assertion verification is for a dedicated inbox. Trusted consumers
+    recheck the assertion with _read_verified_message before using it.
+    """
 
     def __init__(
         self,
@@ -161,8 +170,10 @@ class ManagedMCPRuntime:
         trip_listener: str = "mcp-server",
         topics: TopicMap = DEFAULT_TOPICS,
         topic_address: str | None = None,
+        verify_application_assertion: Callable[[AgentMessage], bool] | None = None,
     ) -> None:
         _validate_registered_agent_id(agent_id)
+        self._verify_application_assertion = verify_application_assertion
         # Raises unless the address is this agent id's own.
         self._live_client_id = live_session_client_id(agent_id, topic_address)
         #: Set only for a two-level address; None means the agent id itself.
@@ -783,9 +794,16 @@ class ManagedMCPRuntime:
         ):
             try:
                 message = AgentMessage.from_json(mqtt_message.payload)
-            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            except (TypeError, ValueError, UnicodeDecodeError):
+                logger.warning("discarding invalid message envelope")
+                ack_adapter.ack(mqtt_message)
+                return
+            if (
+                self._verify_application_assertion is not None
+                and not await self._verify_inbound_assertion(message, topic)
+            ):
                 logger.warning(
-                    "discarding invalid message envelope: %s", sanitize_field(exc)
+                    "discarding message with missing or invalid application assertion"
                 )
                 ack_adapter.ack(mqtt_message)
                 return
@@ -836,6 +854,47 @@ class ManagedMCPRuntime:
 
         ack_adapter.ack(mqtt_message)
 
+    def _accepts_application_assertion(
+        self, message: AgentMessage, source_topic: str
+    ) -> bool:
+        verify = self._verify_application_assertion
+        if (
+            verify is None
+            or not message.application_assertion
+            or message.to != self.agent_id
+            or source_topic != self._inbox_topic()
+        ):
+            return False
+        try:
+            return verify(message.model_copy()) is True
+        except (TypeError, ValueError, KeyError, IndexError):
+            return False
+        except Exception:
+            raise ApplicationAssertionUnavailable(
+                "application assertion verification unavailable"
+            ) from None
+
+    async def _verify_inbound_assertion(
+        self, message: AgentMessage, source_topic: str
+    ) -> bool:
+        backoff = 1.0
+        while not self._stopping.is_set():
+            try:
+                return self._accepts_application_assertion(message, source_topic)
+            except ApplicationAssertionUnavailable:
+                logger.warning("application assertion verification unavailable; retrying")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, _STORE_RETRY_BACKOFF_MAX)
+        raise asyncio.CancelledError
+
+    async def _read_verified_message(self, message_id: str) -> AgentMessage | None:
+        """Recheck a pending envelope for trusted code at the point of use."""
+        if self._verify_application_assertion is None:
+            return None
+        return await self.store.read_inbox_envelope(
+            message_id, verify=self._accepts_application_assertion
+        )
+
     async def send_message(
         self,
         *,
@@ -845,7 +904,9 @@ class ManagedMCPRuntime:
         content_type: str = "text/plain",
         priority: SendPriority = "normal",
         in_reply_to: str | None = None,
+        make_application_assertion: Callable[[AgentMessage], str] | None = None,
     ) -> dict[str, str]:
+        """Publish an envelope. Only in-process callers can attach assertions."""
         if priority not in get_args(SendPriority):
             raise ValueError("priority must be low, normal, or high")
         # A two-level recipient is found through the directory, which is
@@ -873,10 +934,19 @@ class ManagedMCPRuntime:
             hops=hops,
             origin=origin,
         )
+        topic = self.topics.route(to, topic_address=self.registry.topic_address(to))
+        if make_application_assertion is not None:
+            if topic == self.topics.broadcast:
+                raise ValueError("application assertions require a directed inbox")
+            assertion = make_application_assertion(message.model_copy())
+            if not assertion:
+                raise ValueError("application assertion must be nonempty")
+            message = AgentMessage.model_validate({
+                **message.model_dump(),
+                "application_assertion": assertion,
+            })
         await self._client.publish(
-            self.topics.route(
-                to, topic_address=self.registry.topic_address(to)
-            ),
+            topic,
             message.to_json(),
             qos=1,
             retain=False,
@@ -931,12 +1001,19 @@ class ManagedMCPRuntime:
         *,
         max_messages: int,
     ) -> list[dict]:
-        sqlite_store = type(self.store) is SQLiteMessageStore
-        if sqlite_store:
-            messages, quarantined_ids = await self.store.read_with_status(
-                max_messages=max_messages,
-                max_page_bytes=MAX_INBOX_PAGE_BYTES,
-            )
+        verifying = self._verify_application_assertion is not None
+        bounded_store = type(self.store) is SQLiteMessageStore or verifying
+        if bounded_store:
+            try:
+                messages, quarantined_ids = await self.store.read_with_status(
+                    max_messages=max_messages,
+                    max_page_bytes=MAX_INBOX_PAGE_BYTES,
+                    verify=self._accepts_application_assertion if verifying else None,
+                )
+            except ApplicationAssertionUnavailable:
+                raise TransportUnavailable(
+                    "application assertion verification unavailable"
+                ) from None
         else:
             reader = getattr(self.store, "read_with_status", None)
             if reader is None:
@@ -947,7 +1024,7 @@ class ManagedMCPRuntime:
 
         if quarantined_ids:
             await self._advance_inbox_generation()
-        return messages if sqlite_store else _bound_inbox_page(messages)
+        return messages if bounded_store else _bound_inbox_page(messages)
 
     async def inbox_state(
         self,
@@ -1015,7 +1092,19 @@ class ManagedMCPRuntime:
             generation = self._inbox_generation
 
         try:
-            metadata = await self.store.pending_metadata(limit=max_messages)
+            if self._verify_application_assertion is None:
+                metadata = await self.store.pending_metadata(limit=max_messages)
+            else:
+                metadata, quarantined_ids = await self.store.pending_metadata_with_status(
+                    limit=max_messages,
+                    verify=self._accepts_application_assertion,
+                )
+                if quarantined_ids:
+                    await self._advance_inbox_generation()
+        except ApplicationAssertionUnavailable:
+            raise TransportUnavailable(
+                "application assertion verification unavailable"
+            ) from None
         except (OSError, sqlite3.Error) as exc:
             raise StoreUnavailable(
                 f"could not read swarmbus inbox metadata: {exc}"

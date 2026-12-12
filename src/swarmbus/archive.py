@@ -1203,6 +1203,35 @@ class SQLiteMessageStore:
             "future_rows": future_rows,
         }
 
+    async def read_inbox_envelope(
+        self,
+        message_id: str,
+        *,
+        verify: Callable[[AgentMessage, str], bool] | None = None,
+    ) -> AgentMessage | None:
+        """Read a pending raw envelope for application-side verification."""
+        await self._ensure_open()
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                f"""SELECT {_INBOX_MESSAGE_COLUMNS}, envelope, source_topic
+                    FROM inbox_messages
+                    WHERE id = ? AND acknowledged_at IS NULL
+                      AND envelope IS NOT NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM inbox_message_quarantine
+                          WHERE message_id = inbox_messages.id
+                      )""",
+                (message_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        if row is None:
+            return None
+        message = self._deserialize_envelope(row)
+        if verify is not None and not verify(message, row["source_topic"]):
+            return None
+        return message
+
     async def lookup(self, message_id: str) -> dict | None:
         """Return from/hops/origin of an admitted or held message, if known."""
         await self._ensure_open()
@@ -1262,7 +1291,7 @@ class SQLiteMessageStore:
         return removed
 
     @staticmethod
-    def _deserialize_row(row: aiosqlite.Row) -> dict:
+    def _deserialize_envelope(row: aiosqlite.Row) -> AgentMessage:
         if row["envelope"] is not None:
             message = AgentMessage.from_json(row["envelope"])
             envelope_projection = (
@@ -1305,7 +1334,13 @@ class SQLiteMessageStore:
                     "reply_to": row["reply_to"],
                 },
             )
+        return message
+
+    @staticmethod
+    def _deserialize_row(row: aiosqlite.Row) -> dict:
+        message = SQLiteMessageStore._deserialize_envelope(row)
         payload = message.model_dump(by_alias=True, mode="json")
+        payload.pop("application_assertion")
         payload["untrusted"] = True
         sender_state = SenderStateObserved.model_validate(
             {
@@ -1377,11 +1412,45 @@ class SQLiteMessageStore:
         ) as cursor:
             return (await cursor.fetchone())[0]
 
+    async def _quarantine_unverified(
+        self,
+        db: aiosqlite.Connection,
+        verify: Callable[[AgentMessage, str], bool],
+    ) -> list[str]:
+        """Recheck pending rows inside the transaction that exposes them."""
+        rejected = []
+        async with db.execute(
+            f"""SELECT {_INBOX_MESSAGE_COLUMNS}, envelope, source_topic
+                FROM inbox_messages
+                WHERE acknowledged_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM inbox_message_quarantine
+                      WHERE message_id = inbox_messages.id
+                  )"""
+        ) as cursor:
+            async for row in cursor:
+                try:
+                    message = self._deserialize_envelope(row)
+                except (TypeError, ValueError) as exc:
+                    rejected.append((self._quarantine_error(exc), row["id"]))
+                    continue
+                if not verify(message, row["source_topic"]):
+                    rejected.append(("application assertion rejected", row["id"]))
+        if rejected:
+            now = datetime.now(timezone.utc).isoformat()
+            await db.executemany(
+                """INSERT INTO inbox_message_quarantine
+                   (quarantined_at, error, message_id) VALUES (?, ?, ?)""",
+                [(now, error, message_id) for error, message_id in rejected],
+            )
+        return [message_id for _, message_id in rejected]
+
     async def read_with_status(
         self,
         max_messages: int = 10,
         *,
         max_page_bytes: int | None = None,
+        verify: Callable[[AgentMessage, str], bool] | None = None,
     ) -> tuple[list[dict], list[str]]:
         """Read pending rows and report rows newly quarantined while decoding."""
         if max_messages < 1:
@@ -1399,6 +1468,10 @@ class SQLiteMessageStore:
                 await db.execute("BEGIN IMMEDIATE")
                 committed = False
                 try:
+                    if verify is not None:
+                        quarantined_ids.extend(
+                            await self._quarantine_unverified(db, verify)
+                        )
                     last_rowid = 0
                     while not page_full and len(messages) < max_messages:
                         remaining = max_messages - len(messages)
@@ -1483,14 +1556,35 @@ class SQLiteMessageStore:
         )
         return messages
 
-    async def pending_metadata(self, limit: int = 1000) -> dict:
+    async def pending_metadata(
+        self,
+        limit: int = 1000,
+        *,
+        verify: Callable[[AgentMessage, str], bool] | None = None,
+    ) -> dict:
         """Return a bounded, non-consuming view of pending inbox metadata."""
+        metadata, _ = await self.pending_metadata_with_status(limit, verify=verify)
+        return metadata
+
+    async def pending_metadata_with_status(
+        self,
+        limit: int = 1000,
+        *,
+        verify: Callable[[AgentMessage, str], bool] | None = None,
+    ) -> tuple[dict, list[str]]:
+        """Return pending metadata and any rows quarantined during verification."""
         if limit < 1:
             raise ValueError("limit must be at least 1")
         await self._ensure_open()
+        quarantined_ids = []
         async with self._inbox_lock:
             async with self._connect() as db:
-                await db.execute("BEGIN")
+                if verify is None:
+                    await db.execute("BEGIN")
+                else:
+                    db.row_factory = aiosqlite.Row
+                    await db.execute("BEGIN IMMEDIATE")
+                    quarantined_ids = await self._quarantine_unverified(db, verify)
                 pending_count = await self._pending_inbox_count(db)
                 async with db.execute(
                     """SELECT id, from_agent, received_at, priority
@@ -1506,6 +1600,8 @@ class SQLiteMessageStore:
                     (limit,),
                 ) as cursor:
                     rows = await cursor.fetchall()
+                if verify is not None:
+                    await db.commit()
         return {
             "pending_count": pending_count,
             "pending_messages": [
@@ -1519,7 +1615,7 @@ class SQLiteMessageStore:
                 for row in rows
             ],
             "truncated": pending_count > len(rows),
-        }
+        }, quarantined_ids
 
     async def ack(self, message_ids: list[str]) -> int:
         """Acknowledge messages after the caller has durably handled them."""

@@ -471,11 +471,25 @@ async def test_read_inbox_counts_escaped_bytes_in_real_messages(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_read_inbox_quarantines_a_row_that_cannot_fit(tmp_path, monkeypatch):
-    runtime = ManagedMCPRuntime(agent_id="foo", state_path=tmp_path / "inbox.sqlite3")
+@pytest.mark.parametrize("verify_assertions", [False, True])
+async def test_read_inbox_quarantines_a_row_that_cannot_fit(
+    tmp_path, monkeypatch, verify_assertions
+):
+    def verify(message: AgentMessage) -> bool:
+        return message.application_assertion == f"fixture assertion for {message.id}"
+
+    runtime = ManagedMCPRuntime(
+        agent_id="foo",
+        state_path=tmp_path / "inbox.sqlite3",
+        verify_application_assertion=verify if verify_assertions else None,
+    )
     first = AgentMessage.create(from_="wren", to="foo", subject="long", body="text " * 100)
     second = AgentMessage.create(from_="wren", to="foo", subject="short", body="hello")
     for message in (first, second):
+        if verify_assertions:
+            message = message.model_copy(
+                update={"application_assertion": f"fixture assertion for {message.id}"},
+            )
         await runtime.store.store(message, source_topic=runtime.topics.inbox("foo"))
 
     rows = await runtime.store.read()
@@ -487,6 +501,7 @@ async def test_read_inbox_quarantines_a_row_that_cannot_fit(tmp_path, monkeypatc
 
     page = await runtime.read_inbox(max_messages=1)
     assert [row["id"] for row in page] == [second.id]
+    assert "application_assertion" not in page[0]
     assert [row["id"] for row in await runtime.store.read()] == [second.id]
     assert await runtime.store.pending_inbox_count() == 1
 
