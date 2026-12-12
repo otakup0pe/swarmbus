@@ -459,6 +459,46 @@ async def test_shutdown_is_acknowledged_before_daemon_stops(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_shutdown_drains_an_abandoned_attention_poll(tmp_path):
+    socket_path = tmp_path / "runtime.sock"
+    runtime = _FakeRuntime()
+    poll_started = asyncio.Event()
+    release_poll = asyncio.Event()
+
+    async def wait_for_inbox_change(**params):
+        poll_started.set()
+        await release_poll.wait()
+        return runtime.inbox_state.return_value
+
+    runtime.inbox_state.side_effect = wait_for_inbox_change
+    daemon = LocalRuntimeDaemon(runtime, socket_path)
+    await daemon.start()
+    stop_task = None
+    try:
+        _, writer = await asyncio.open_unix_connection(str(socket_path))
+        try:
+            writer.write(_encode_frame(_request("inbox_state", {"wait_seconds": 30})))
+            await writer.drain()
+            await asyncio.wait_for(poll_started.wait(), timeout=5)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        response = await _raw_call(socket_path, _request("shutdown", {}))
+        assert response["result"] == {"accepted": True}
+        await asyncio.wait_for(daemon.wait_for_shutdown(), timeout=5)
+        stop_task = asyncio.create_task(daemon.stop())
+        await asyncio.wait_for(asyncio.shield(stop_task), timeout=5)
+        runtime.stop.assert_awaited_once_with()
+    finally:
+        release_poll.set()
+        if stop_task is None:
+            await daemon.stop()
+        else:
+            await stop_task
+
+
+@pytest.mark.asyncio
 async def test_shutdown_rejects_a_different_peer_uid(tmp_path):
     socket_path = tmp_path / "runtime.sock"
     runtime = _FakeRuntime()

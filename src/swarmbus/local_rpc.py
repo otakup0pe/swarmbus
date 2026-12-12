@@ -640,6 +640,24 @@ class LocalRuntimeDaemon:
             return _failure("permission_denied", "peer uid does not match")
         return None
 
+    async def _read_attention(self, params: dict[str, Any]) -> dict:
+        if self._shutdown_requested.is_set():
+            raise TransportUnavailable("local RPC daemon is stopping")
+
+        poll = asyncio.create_task(self.runtime.inbox_state(**params))
+        shutdown = asyncio.create_task(self.wait_for_shutdown())
+        try:
+            done, _ = await asyncio.wait(
+                (poll, shutdown), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if poll in done:
+                return poll.result()
+            raise TransportUnavailable("local RPC daemon is stopping")
+        finally:
+            poll.cancel()
+            shutdown.cancel()
+            await asyncio.gather(poll, shutdown, return_exceptions=True)
+
     async def _dispatch(self, operation: str, params: dict[str, Any]) -> Any:
         allowed = _DISPATCH_PARAMS.get(operation)
         if allowed is None:
@@ -665,7 +683,7 @@ class LocalRuntimeDaemon:
         if operation == "read_inbox":
             return await self.runtime.read_inbox(**params)
         if operation == "inbox_state":
-            return await self.runtime.inbox_state(**params)
+            return await self._read_attention(params)
         if operation == "list_states":
             return await self.runtime.list_states(**params)
         if operation == "list_states_page":
@@ -767,6 +785,7 @@ class LocalRuntimeDaemon:
                 await self.stop()
 
     async def stop(self) -> None:
+        self.request_shutdown()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
